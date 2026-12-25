@@ -1,0 +1,239 @@
+name: Deploy Production
+
+on:
+  push:
+    tags:
+      - "*-release"
+  workflow_dispatch:
+
+jobs:
+  deploy_production:
+    name: Deploy to VPS (Docker)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate required SSH & server secrets
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "${SERVER_HOST:-}" ] || [ -z "${SERVER_USER:-}" ]; then
+            echo "❌ SERVER_HOST and SERVER_USER must be configured in GitHub Actions Secrets."
+            exit 1
+          fi
+          if [ -z "${SSH_PRIVATE_KEY:-}" ] && [ -z "${SSH_PASSWORD:-}" ]; then
+            echo "❌ Either SSH_PRIVATE_KEY or SSH_PASSWORD must be configured in GitHub Actions Secrets."
+            exit 1
+          fi
+
+      - name: Install sshpass if password auth is configured
+        if: ${{ secrets.SSH_PASSWORD != '' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass
+
+      - name: Deploy via SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          SERVER_PROJECT_DIR: ${{ secrets.SERVER_PROJECT_DIR }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          RECEIPT_API_KEY: ${{ secrets.RECEIPT_API_KEY }}
+          REQUIRE_API_KEY: ${{ vars.REQUIRE_API_KEY || secrets.REQUIRE_API_KEY }}
+          MODEL_ID: ${{ vars.MODEL_ID || secrets.MODEL_ID }}
+          MAX_FILE_SIZE_BYTES: ${{ vars.MAX_FILE_SIZE_BYTES || secrets.MAX_FILE_SIZE_BYTES }}
+          MAX_IMAGE_SIDE: ${{ vars.MAX_IMAGE_SIDE || secrets.MAX_IMAGE_SIDE }}
+          LOAD_MODEL_ON_STARTUP: ${{ vars.LOAD_MODEL_ON_STARTUP || secrets.LOAD_MODEL_ON_STARTUP }}
+          APP_PORT: ${{ vars.APP_PORT || '7860' }}
+        run: |
+          set -e
+          echo "🔑 Connecting to ${SERVER_USER}@${SERVER_HOST}:${SERVER_PORT:-22}..."
+
+          if [ -n "${SSH_PASSWORD:-}" ]; then
+            echo "ℹ️ SSH Password: [CONFIGURED]"
+          else
+            echo "ℹ️ SSH Password: [NOT SET]"
+          fi
+          if [ -n "${SSH_PRIVATE_KEY:-}" ]; then
+            echo "ℹ️ SSH Private Key: [CONFIGURED]"
+          else
+            echo "ℹ️ SSH Private Key: [NOT SET]"
+          fi
+
+          SSH_KEY_ARGS=""
+          if [ -n "${SSH_PRIVATE_KEY:-}" ]; then
+            mkdir -p "$HOME/.ssh"
+            printf '%s\n' "${SSH_PRIVATE_KEY}" | tr -d '\r' > "$HOME/.ssh/id_rsa"
+            chmod 600 "$HOME/.ssh/id_rsa"
+            SSH_KEY_ARGS="-i $HOME/.ssh/id_rsa"
+          fi
+
+          SSH_OPTS="-p ${SERVER_PORT:-22} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+
+          run_ssh() {
+            if [ -n "${SSH_PASSWORD:-}" ]; then
+              export SSHPASS="${SSH_PASSWORD}"
+              if [ -z "${SSH_PRIVATE_KEY:-}" ]; then
+                sshpass -e ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no $SSH_OPTS "${SERVER_USER}@${SERVER_HOST}" "$@"
+              else
+                sshpass -e ssh $SSH_KEY_ARGS $SSH_OPTS "${SERVER_USER}@${SERVER_HOST}" "$@"
+              fi
+            else
+              ssh -o PreferredAuthentications=publickey $SSH_KEY_ARGS $SSH_OPTS "${SERVER_USER}@${SERVER_HOST}" "$@"
+            fi
+          }
+
+          run_ssh "RELEASE_TAG='${RELEASE_TAG}' SERVER_PROJECT_DIR='${SERVER_PROJECT_DIR}' RECEIPT_API_KEY='${RECEIPT_API_KEY}' REQUIRE_API_KEY='${REQUIRE_API_KEY}' MODEL_ID='${MODEL_ID}' MAX_FILE_SIZE_BYTES='${MAX_FILE_SIZE_BYTES}' MAX_IMAGE_SIDE='${MAX_IMAGE_SIDE}' LOAD_MODEL_ON_STARTUP='${LOAD_MODEL_ON_STARTUP}' APP_PORT='${APP_PORT:-7860}' bash -s" << 'EOF'
+          set -e
+          echo "🚀 Starting My Finance Receipt Donut Auto-Deployment (Docker Mode)..."
+
+          if [ -n "${SERVER_PROJECT_DIR:-}" ] && [ -d "${SERVER_PROJECT_DIR}" ]; then
+            PROJECT_DIR="${SERVER_PROJECT_DIR}"
+          elif [ -d "$HOME/app/my-finance-receipt-donut" ]; then
+            PROJECT_DIR="$HOME/app/my-finance-receipt-donut"
+          elif [ -d "$HOME/app/receipt-donut" ]; then
+            PROJECT_DIR="$HOME/app/receipt-donut"
+          else
+            PROJECT_DIR="$(pwd)"
+          fi
+
+          echo "📂 Working directory: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+
+          echo "📦 1. Stashing local custom changes..."
+          git stash save "Auto-stash before deployment $(date +'%Y-%m-%d %H:%M:%S')" || true
+
+          if [ -n "${RELEASE_TAG:-}" ]; then
+            echo "🔄 2. Fetching & Checking out release tag ${RELEASE_TAG}..."
+            git fetch --tags origin
+            git checkout "${RELEASE_TAG}"
+          else
+            echo "🔄 2. Fetching & Pulling latest code from master branch..."
+            git fetch origin master
+            git merge origin/master --no-edit || git rebase origin/master
+          fi
+
+          echo "🧩 3. Restoring local custom changes..."
+          git stash pop || true
+
+          # Prefer GitHub Actions secrets/vars. When they are not configured,
+          # unset the empty forwarded values so Docker / .env on the VPS takes precedence.
+          for var in RECEIPT_API_KEY REQUIRE_API_KEY MODEL_ID MAX_FILE_SIZE_BYTES MAX_IMAGE_SIDE LOAD_MODEL_ON_STARTUP; do
+            eval "val=\${$var:-}"
+            if [ -z "$val" ]; then
+              unset "$var"
+            fi
+          done
+
+          # Check if REQUIRE_API_KEY is explicitly disabled in env or .env
+          EFFECTIVE_REQUIRE_API_KEY="${REQUIRE_API_KEY:-}"
+          if [ -z "$EFFECTIVE_REQUIRE_API_KEY" ] && [ -f .env ]; then
+            EFFECTIVE_REQUIRE_API_KEY=$(grep -E '^REQUIRE_API_KEY=' .env 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '"\r ')
+          fi
+
+          if [ "${EFFECTIVE_REQUIRE_API_KEY:-true}" != "false" ]; then
+            if [ -z "${RECEIPT_API_KEY:-}" ] && ! grep -Eq '^RECEIPT_API_KEY=.+$' .env 2>/dev/null; then
+              echo "❌ Missing RECEIPT_API_KEY. Configure the GitHub Actions secret or PROJECT_DIR/.env on the VPS."
+              exit 1
+            fi
+          fi
+
+          # Detect if docker can run directly or requires sudo
+          DOCKER_BIN="docker"
+          if ! docker ps >/dev/null 2>&1; then
+            if sudo -n docker ps >/dev/null 2>&1; then
+              DOCKER_BIN="sudo docker"
+            else
+              echo "⚠️ Running docker directly. If permission is denied, add user to docker group (sudo usermod -aG docker $USER)."
+            fi
+          fi
+
+          COMPOSE_FILE=""
+          for candidate in docker-compose.yml compose.yml docker/docker-compose.yml docker/compose.yml; do
+            if [ -f "$candidate" ]; then
+              COMPOSE_FILE="$candidate"
+              break
+            fi
+          done
+
+          CONTAINER_NAME="my-finance-receipt-donut"
+          IMAGE_NAME="my-finance-receipt-donut:latest"
+          TARGET_PORT="${APP_PORT:-7860}"
+
+          if [ -n "$COMPOSE_FILE" ]; then
+            echo "🐳 4. Deploying with Docker Compose ($COMPOSE_FILE)..."
+            set -- -f "$COMPOSE_FILE"
+            if [ -f .env ]; then
+              set -- --env-file .env "$@"
+            elif [ -f docker/.env ]; then
+              set -- --env-file docker/.env "$@"
+            fi
+
+            $DOCKER_BIN compose "$@" up -d --build --remove-orphans
+
+            echo "📊 5. Checking active Docker containers..."
+            $DOCKER_BIN compose "$@" ps || true
+
+            if [ "${EFFECTIVE_REQUIRE_API_KEY:-true}" != "false" ]; then
+              echo "🔐 6. Verifying container runtime credentials..."
+              SERVICE_NAME=$($DOCKER_BIN compose "$@" ps --services | head -n1)
+              $DOCKER_BIN compose "$@" exec -T "$SERVICE_NAME" sh -c 'test -n "$RECEIPT_API_KEY"'
+            fi
+          else
+            echo "🐳 4. Building & deploying standalone Docker container ($CONTAINER_NAME)..."
+            $DOCKER_BIN build -t "$IMAGE_NAME" .
+
+            $DOCKER_BIN rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+            RUN_ARGS="-d --name $CONTAINER_NAME --restart unless-stopped -p ${TARGET_PORT}:7860"
+            if [ -f .env ]; then
+              RUN_ARGS="$RUN_ARGS --env-file .env"
+            fi
+            for var in RECEIPT_API_KEY REQUIRE_API_KEY MODEL_ID MAX_FILE_SIZE_BYTES MAX_IMAGE_SIDE LOAD_MODEL_ON_STARTUP; do
+              eval "val=\${$var:-}"
+              if [ -n "$val" ]; then
+                RUN_ARGS="$RUN_ARGS -e ${var}=${val}"
+              fi
+            done
+
+            # shellcheck disable=SC2086
+            $DOCKER_BIN run $RUN_ARGS "$IMAGE_NAME"
+
+            echo "📊 5. Checking active Docker container..."
+            $DOCKER_BIN ps --filter "name=${CONTAINER_NAME}" || true
+
+            if [ "${EFFECTIVE_REQUIRE_API_KEY:-true}" != "false" ]; then
+              echo "🔐 6. Verifying container runtime credentials..."
+              $DOCKER_BIN exec "$CONTAINER_NAME" sh -c 'test -n "$RECEIPT_API_KEY"'
+            fi
+          fi
+
+          echo "🩺 7. Waiting for the Receipt Donut API to be healthy (port ${TARGET_PORT})..."
+          SERVER_READY=0
+          for attempt in $(seq 1 60); do
+            HEALTH_STATUS=$(curl -fsS "http://127.0.0.1:${TARGET_PORT}/health" 2>/dev/null || true)
+            if printf '%s' "$HEALTH_STATUS" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+              SERVER_READY=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$SERVER_READY" -ne 1 ]; then
+            echo "❌ Receipt Donut API did not become healthy in time."
+            if [ -n "$COMPOSE_FILE" ]; then
+              $DOCKER_BIN compose "$@" logs --tail 120 || true
+            else
+              $DOCKER_BIN logs --tail 120 "$CONTAINER_NAME" || true
+            fi
+            exit 1
+          fi
+
+          echo "✅ Deployment complete! My Finance Receipt Donut API running safely in Docker."
+          EOF
