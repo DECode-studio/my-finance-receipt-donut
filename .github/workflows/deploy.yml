@@ -30,10 +30,15 @@ jobs:
           fi
 
       - name: Install sshpass if password auth is configured
-        if: ${{ secrets.SSH_PASSWORD != '' }}
+        env:
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq sshpass
+          if [ -n "${SSH_PASSWORD:-}" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq sshpass
+          else
+            echo "Skipping sshpass installation (SSH_PASSWORD not set)."
+          fi
 
       - name: Deploy via SSH
         env:
