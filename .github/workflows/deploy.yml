@@ -205,7 +205,7 @@ jobs:
 
             $DOCKER_BIN rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
-            RUN_ARGS="-d --name $CONTAINER_NAME --restart unless-stopped -p ${TARGET_PORT}:7860"
+            RUN_ARGS="-d --name $CONTAINER_NAME --restart unless-stopped -p ${TARGET_PORT}:7860 -v my-finance-receipt-donut-hf-cache:/tmp/hf_cache"
             if [ -f .env ]; then
               RUN_ARGS="$RUN_ARGS --env-file .env"
             fi
@@ -230,10 +230,14 @@ jobs:
 
           echo "🩺 7. Waiting for the Receipt Donut API to be healthy (port ${TARGET_PORT})..."
           SERVER_READY=0
-          for attempt in $(seq 1 60); do
+          for attempt in $(seq 1 150); do
             HEALTH_STATUS=$(curl -fsS "http://127.0.0.1:${TARGET_PORT}/health" 2>/dev/null || true)
             if printf '%s' "$HEALTH_STATUS" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
               SERVER_READY=1
+              break
+            fi
+            if [ -z "$COMPOSE_FILE" ] && ! $DOCKER_BIN ps --filter "name=^/${CONTAINER_NAME}$" --filter "status=running" -q | grep -q .; then
+              echo "❌ Container $CONTAINER_NAME stopped unexpectedly."
               break
             fi
             sleep 2
