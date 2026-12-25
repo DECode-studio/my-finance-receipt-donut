@@ -14,8 +14,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN useradd -m -u 1000 user
 WORKDIR /home/user/app
 
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 COPY requirements-api.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir --index-url "${TORCH_INDEX_URL}" "torch>=2.2.0,<3.0.0" && \
     pip install --no-cache-dir -r requirements-api.txt
 
 COPY --chown=user:user api ./api

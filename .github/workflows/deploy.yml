@@ -199,7 +199,9 @@ jobs:
             fi
           else
             echo "🐳 4. Building & deploying standalone Docker container ($CONTAINER_NAME)..."
+            $DOCKER_BIN builder prune -f >/dev/null 2>&1 || true
             $DOCKER_BIN build -t "$IMAGE_NAME" .
+            $DOCKER_BIN image prune -f >/dev/null 2>&1 || true
 
             $DOCKER_BIN rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
 
