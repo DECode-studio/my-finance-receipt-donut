@@ -58,7 +58,14 @@ jobs:
           APP_PORT: ${{ vars.APP_PORT || '7860' }}
         run: |
           set -e
-          echo "🔑 Connecting to ${SERVER_USER}@${SERVER_HOST}:${SERVER_PORT:-22}..."
+          PORT="$(printf '%s' "${SERVER_PORT:-22}" | tr -d '[:space:]')"
+          PORT="${PORT:-22}"
+          if ! printf '%s' "$PORT" | grep -Eq '^[0-9]+$'; then
+            echo "❌ Invalid SERVER_PORT secret: must be a numeric port (e.g. 22)."
+            exit 1
+          fi
+
+          echo "🔑 Connecting to ${SERVER_USER}@${SERVER_HOST}:${PORT}..."
 
           if [ -n "${SSH_PASSWORD:-}" ]; then
             echo "ℹ️ SSH Password: [CONFIGURED]"
@@ -79,7 +86,7 @@ jobs:
             SSH_KEY_ARGS="-i $HOME/.ssh/id_rsa"
           fi
 
-          SSH_OPTS="-p ${SERVER_PORT:-22} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+          SSH_OPTS="-p ${PORT} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 
           run_ssh() {
             if [ -n "${SSH_PASSWORD:-}" ]; then
