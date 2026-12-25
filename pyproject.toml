@@ -1,6 +1,6 @@
 [project]
 name = "my-finance-receipt-api"
-version = "1.0.1"
+version = "1.0.2"
 description = "FastAPI wrapper for Donut CORD-v2 receipt parsing"
 requires-python = ">=3.11"
 
